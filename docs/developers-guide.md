@@ -2158,6 +2158,11 @@ The selection is `cmd_mox/unittests/test_named_pipe_server_lifecycle.py`,
 `test_named_pipe_admission.py`, and `test_named_pipe_join_properties.py`.
 Restore the committed selection after the audit.
 
+The platform deprecation tests keep their warning-count, category and message
+assertions under mutation, but omit the fixed `stacklevel` caller attribution,
+because the trampoline necessarily inserts frames between the helper and its
+caller.
+
 The gated documents are also read at collection time: `DOCUMENTS` in
 `tests/helpers/documentation_examples.py` names `README.md`,
 `docs/users-guide.md`, and `docs/v0-3-0-migration-guide.md`, and the example
