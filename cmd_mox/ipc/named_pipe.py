@@ -13,7 +13,6 @@ from cmd_mox import _path_utils as path_utils
 from cmd_mox.ipc.windows import (
     ERROR_FILE_NOT_FOUND,
     ERROR_IO_PENDING,
-    ERROR_MORE_DATA,
     ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED,
     ERROR_PIPE_BUSY,
@@ -41,13 +40,18 @@ from ._named_pipe_limits import (
     join_threads_before,
 )
 from ._named_pipe_reply import ReplyDelivery
+from ._overlapped_io import (
+    OverlappedCancelled,
+    PipeIoSession,
+    read_overlapped_chunk,
+)
 from ._server_core import (
     IPCHandlers,
     _BaseIPCServer,
     _CallbackServerBase,
 )
 from ._win32_named_pipe_backend import Win32NamedPipeBackend
-from .deadline import compute_deadline, remaining, timeout_ms, wait_with_budget
+from .deadline import compute_deadline, timeout_ms
 
 if typ.TYPE_CHECKING:
     import collections.abc as cabc
@@ -288,16 +292,6 @@ class _NamedPipeState:
         with contextlib.suppress(self._backend.error):
             self._backend.get_overlapped_result(handle, overlapped)
 
-    def _wait_for_overlapped(self, event: object, timeout_ms: int) -> int:
-        """Wait for *event* or shutdown, whichever comes first.
-
-        Returns
-        -------
-        int
-            The ``WaitForMultipleObjects`` result code.
-        """
-        return self._backend.wait([event, self._win32_stop_handle()], timeout_ms)
-
     def _try_connect_pipe(self, handle: object) -> tuple[bool, bool]:
         """Attempt to connect *handle* to the named pipe.
 
@@ -335,8 +329,9 @@ class _NamedPipeState:
             ``(keep_serving, connected)`` for the accept loop.
         """
         wait_ms = timeout_ms(self.accept_timeout)
+        handles = [event, self._win32_stop_handle()]
         while True:
-            result = self._wait_for_overlapped(event, wait_ms)
+            result = self._backend.wait(handles, wait_ms)
             if result == self._backend.WAIT_OBJECT_0:
                 break
             # Any other result is a stop or a failed wait; stop_event confirms.
@@ -617,7 +612,12 @@ class _NamedPipeState:
         serving.serve_one_request(self, handle, started)
 
     def _deliver_reply(self, handle: object, payload: bytes, deadline: float) -> bool:
-        """Write the reply and watch for the client's close.
+        """Write the reply and watch for the client's close, within *deadline*.
+
+        *deadline* is the connection's shared budget, so delivery draws the
+        remainder the request read left rather than starting a fresh one. The
+        shutdown event is the other way out, so a stop is never blocked by a
+        client that has stopped reading.
 
         Returns
         -------
@@ -625,11 +625,15 @@ class _NamedPipeState:
             ``True`` when the client closed the pipe after the reply was
             queued, ``False`` when it sent more data instead. The close
             acknowledges the exchange rather than proving the bytes were read.
-        """
+
+        Raises
+        ------
+        ReplyTimeoutError
+            If the shared deadline expires or the server stops before delivery.
+        """  # ruff: ignore[docstring-extraneous-exception] - ReplyTimeoutError is raised by ReplyDelivery.deliver
         delivery = ReplyDelivery(
             self._backend,
-            wait=self._wait_for_overlapped,
-            cancel=self._cancel_overlapped,
+            stop_handle=self._win32_stop_handle,
             clock=self._clock,
         )
         return delivery.deliver(handle, payload, deadline)
@@ -648,20 +652,18 @@ class _NamedPipeState:
             The raw request bytes.
         """
         return read_pipe_message(
-            handle,
-            win32file=self._backend.win32file,
-            pywintypes=self._backend.pywintypes,
+            read_chunk=functools.partial(self._read_chunk, handle, deadline),
+            error=self._backend.error,
             options=PipeReadOptions(
                 chunk_size=PIPE_CHUNK_SIZE,
                 max_bytes=MAX_MESSAGE_SIZE,
-                read_chunk=functools.partial(self._read_chunk, handle, deadline),
             ),
         )
 
     def _read_chunk(
         self, handle: object, deadline: float, chunk_size: int
     ) -> tuple[int, bytes]:
-        """Read up to *chunk_size* bytes with a cancellable overlapped read.
+        """Read up to *chunk_size* bytes through the shared overlapped helper.
 
         Returns
         -------
@@ -674,95 +676,34 @@ class _NamedPipeState:
             If *deadline* has already expired or the server stops before the
             read completes. A pending read is cancelled and drained before the
             signal escapes.
-        """  # ruff: ignore[docstring-extraneous-exception] - _require_read_budget raises it.
-        # Checked per chunk so a fast peer cannot leave the read unbounded.
-        self._require_read_budget(deadline)
-        overlapped, event = self._backend.create_overlapped()
-        try:
-            buffer = self._backend.allocate_read_buffer(chunk_size)
-            # Setup can consume the budget; never issue I/O without it.
-            self._require_read_budget(deadline)
-            if self._start_overlapped_read(handle, buffer, overlapped) == (
-                ERROR_IO_PENDING
-            ):
-                self._await_read(handle, overlapped, event, deadline)
-            # A synchronous completion can land after a delayed pre-check.
-            self._require_read_budget(deadline)
-            return self._finish_overlapped_read(handle, overlapped, buffer, chunk_size)
-        finally:
-            self._backend.close_handle(event)
-
-    def _require_read_budget(self, deadline: float) -> None:
-        """Raise :class:`PipeReadCancelled` once *deadline* is spent."""
-        try:
-            remaining(deadline, clock=self._clock)
-        except TimeoutError:
-            raise PipeReadCancelled(timed_out=True) from None
-
-    def _start_overlapped_read(
-        self, handle: object, buffer: cabc.Buffer, overlapped: object
-    ) -> int:
-        """Issue the overlapped ``ReadFile`` and report its initial status.
-
-        Returns
-        -------
-        int
-            ``ERROR_IO_PENDING`` when the read is still in flight, otherwise
-            the completion status reported synchronously.
         """
         try:
-            status, _ = self._backend.read_file(handle, buffer, overlapped)
-        except self._backend.error as exc:
-            if exc.winerror != ERROR_IO_PENDING:
-                raise
-            return ERROR_IO_PENDING
-        return status
-
-    def _await_read(
-        self, handle: object, overlapped: object, event: object, deadline: float
-    ) -> None:
-        """Wait for the pending read, the deadline, or shutdown.
-
-        Raises
-        ------
-        PipeReadCancelled
-            If the deadline expires or the server stops. A wait that fails for
-            another reason also cancels and drains the pending read first.
-        """
-        result: int | None = None
-        try:
-            result = wait_with_budget(
-                deadline,
-                lambda wait_ms: self._wait_for_overlapped(event, wait_ms),
-                (self._backend.WAIT_OBJECT_0, self._backend.WAIT_TIMEOUT),
-                clock=self._clock,
+            return read_overlapped_chunk(
+                self._io_session(),
+                handle,
+                chunk_size=chunk_size,
+                deadline=deadline,
             )
-        finally:
-            if result != self._backend.WAIT_OBJECT_0:
-                self._cancel_overlapped(handle, overlapped)
-        if result == self._backend.WAIT_OBJECT_0:
-            return
-        raise PipeReadCancelled(timed_out=result == self._backend.WAIT_TIMEOUT)
+        except OverlappedCancelled as exc:
+            # The serving layer reports a cancelled read through
+            # ``PipeReadCancelled``; translate the shared helper's signal so the
+            # connection vocabulary is unchanged by the I/O unification.
+            raise PipeReadCancelled(timed_out=exc.timed_out) from None
 
-    def _finish_overlapped_read(
-        self, handle: object, overlapped: object, buffer: cabc.Buffer, chunk_size: int
-    ) -> tuple[int, bytes]:
-        """Collect the completed overlapped read.
+    def _io_session(self) -> PipeIoSession:
+        """Build the overlapped-I/O session for one worker operation.
 
         Returns
         -------
-        tuple[int, bytes]
-            The ``ReadFile`` status and the transferred bytes.
+        PipeIoSession
+            The backend, the server's shutdown event, the transport's clocked
+            wait seam, and its clock.
         """
-        try:
-            transferred = self._backend.get_overlapped_result(handle, overlapped)
-        except self._backend.error as exc:
-            if exc.winerror != ERROR_MORE_DATA:
-                raise
-            # ERROR_MORE_DATA means the buffer filled and the message continues;
-            # a filled buffer is by definition ``chunk_size`` bytes.
-            return ERROR_MORE_DATA, bytes(memoryview(buffer)[:chunk_size])
-        return 0, bytes(memoryview(buffer)[:transferred])
+        return PipeIoSession(
+            backend=self._backend,
+            stop=self._win32_stop_handle(),
+            clock=self._clock,
+        )
 
     def _poke_pipe(self) -> None:
         """Briefly connect to the pipe so a blocked accept call wakes up."""

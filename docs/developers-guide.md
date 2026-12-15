@@ -1705,6 +1705,16 @@ the whole exchange: the read and the one reply delivery are each bounded by
 what remains of the per-connection budget, and a handler that spends the budget
 still runs to completion before the reply is withheld.
 
+On the named-pipe server, one per-connection deadline from `outer.timeout`
+bounds both the request read and reply delivery, so a slow reader cannot renew
+its budget mid-exchange. The shutdown event is the other way out of the wait:
+`_stop_backend` joins the clients with `join_clients(self.timeout)`, and each
+worker cancels and drains its pending write before it releases the slot. The
+drain polls briefly then blocks until the kernel settles the write (the buffer
+must outlive the operation), so the join is bounded by `self.timeout` for a
+cooperative cancellation but the drain's blocking wait can extend it when a
+driver refuses to cancel.
+
 Named-pipe reply delivery lives in `cmd_mox/ipc/_named_pipe_reply.py`, separate
 from the connection handler: `_NamedPipeState._deliver_reply` builds a
 `ReplyDelivery` per reply and delegates to its `deliver()` method.
@@ -1964,20 +1974,23 @@ its backend type rather than restating the constructor signature.
 
 ### Named-pipe backend selection
 
-The Windows transport reaches `pywin32` through an injected backend rather than
-through module globals of its own. `NamedPipeBackend`, in
+Both endpoints of a named-pipe exchange reach `pywin32` through an injected
+backend rather than through module globals of their own. `NamedPipeBackend`, in
 `cmd_mox/ipc/windows.py`, is the port: a `typing.Protocol` covering the pipe
-lifecycle, the event handles, the overlapped read and write paths (the reply's
-`write_file` and the request's `read_file`), synchronous file I/O, and handle
-closure. Handles, buffers, and overlapped structures stay opaque `object`
-values because they are created by the port and only ever passed back to it.
+lifecycle, the event handles, the overlapped read and write paths, opening the
+client end (`open_pipe`) and waiting for a busy pipe (`wait_named_pipe`),
+synchronous file I/O, and handle closure. Handles, buffers, and overlapped
+structures stay opaque `object` values because they are created by the port and
+only ever passed back to it.
 
-The port also carries the Win32 constants the transport builds its calls from,
-and two module views: `win32file` and `pywintypes`. Those views exist because
-the shared `read_pipe_message` and `write_pipe_payload` helpers in `windows.py`
-perform synchronous I/O and match `pywintypes.error` themselves. The helpers
-take the views as `win32file=` and `pywintypes=` arguments and receive them from
-`.win32file` and `.pywintypes` on the active backend.
+The port deliberately exposes no `win32file` or `pywintypes` module view. An
+attribute holding a whole module would let a caller perform raw I/O, and match
+a raw error type, outside the operations the port declares, which is the bypass
+the seam exists to remove. Instead the shared `read_pipe_message` helper in
+`windows.py` takes a chunk reader and the backend's `error` type, and both
+endpoints supply a reader built from `cmd_mox/ipc/_overlapped_io.py`. The one
+exception, `error`, is the exception type alone rather than a whole module, so
+callers can classify a failure without reaching for `pywintypes`.
 
 Two frozen dataclasses keep long Win32 argument lists legible:
 `NamedPipeCreateSpec` for `CreateNamedPipe` and `PipeFileOpenSpec` for
@@ -1986,12 +1999,19 @@ adding a parameter does not lengthen a signature the transport has to thread
 through.
 
 `NamedPipeServer._create_backend` constructs `Win32NamedPipeBackend` and passes
-it as the keyword-only `backend` argument of `_NamedPipeState`. That is the
-injection point: the state never imports a `pywin32` module. The adapter, in
-`cmd_mox/ipc/_win32_named_pipe_backend.py`, binds the guarded module bindings
-onto the instance in `__init__` and forwards each port method to exactly one
-pywin32 call. Construction reads the bindings rather than the class body
-because they are `None` off Windows, where the module must still import.
+it as the keyword-only `backend` argument of `_NamedPipeState`, while
+`cmd_mox/ipc/client.py` builds one in `_create_backend`. Those are the
+injection points: neither endpoint imports a `pywin32` module at run time. The
+adapter, in `cmd_mox/ipc/_win32_named_pipe_backend.py`, binds the guarded
+module bindings onto the instance in `__init__` and forwards each port method
+to the pywin32 calls it names. Most methods are a single forward; the two that
+open a handle are composites: `create_file` forwards one `CreateFile`, and
+`open_pipe` forwards `CreateFile` then `SetNamedPipeHandleState`, subject to
+the message-read-mode switch. Construction reads the bindings rather than the
+class body because they are `None` off Windows, where the module must still
+import. `open_pipe` opens with `FILE_FLAG_OVERLAPPED` and switches the handle
+to message read mode, and it closes the handle if the mode change fails so a
+failed open never leaks it.
 
 The import guard lives once for the package, in `cmd_mox/ipc/windows.py`. The
 adapter does not add a second one; it imports what that guard already produced.
@@ -2017,6 +2037,37 @@ Extend the relevant fake in `cmd_mox/unittests/_win32_fakes.py`, or the backend
 in `_named_pipe_backend_fakes.py` when the operation belongs to the backend
 port itself. A transport call that bypasses the backend reintroduces the
 module-global dependency the seam exists to remove.
+
+### One overlapped-I/O and cancellation model
+
+`cmd_mox/ipc/_overlapped_io.py` owns the lifecycle both endpoints share:
+`run_overlapped` checks the deadline, creates the overlapped structure and its
+event, issues the operation, treats `ERROR_IO_PENDING` (returned _or_ raised)
+as still in flight, waits on the operation event and, on the server, the
+shutdown event for the remaining budget, and on expiry or shutdown cancels the
+operation with `cancel_io` and drains it before the buffer is released. The
+drain polls `poll_overlapped_result` (a non-blocking `GetOverlappedResult`) for
+a short grace, which is where a cooperative cancellation settles and the caller
+reports promptly. Win32 requires the `OVERLAPPED` and its buffer to stay valid
+until the operation completes, so if the grace expires with the operation still
+pending the drain falls back to a blocking `get_overlapped_result` rather than
+freeing memory the kernel might still touch: an uncooperative driver can delay
+the report, but cannot corrupt memory. The event is closed on every path.
+`read_overlapped_chunk` and `write_overlapped_message` build the request read,
+reply write, reply probe read, and client write on top of it, and
+`write_overlapped_message` checks that the completed write transferred the
+whole payload.
+
+The client used to run its I/O on a helper thread and cancel a blocked
+`ReadFile` with `CancelSynchronousIo`, which meant a thread per operation, an
+outcome dict, and a sentinel. It now issues, waits, cancels, and drains on the
+calling thread like the server, so the two ends share one cancellation model
+and no worker can be left holding the handle. `_cancel_and_drain` polls for a
+short grace so a cooperative cancellation reports the timeout promptly, then
+falls back to a blocking `get_overlapped_result`: an uncooperative driver
+delays the report but cannot have its buffer freed underneath it.
+`OverlappedCancelled` is the single cancellation signal; the transport
+translates it to the shared `TimeoutError` at its boundary.
 
 The real adapter is tested too. `Win32NamedPipeBackend` would otherwise be
 uncovered on POSIX, because every transport test injects the fake, and an

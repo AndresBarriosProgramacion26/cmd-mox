@@ -55,8 +55,9 @@ class _SynchronousReplyBackend:
         self, handle: object, payload: bytes, overlapped: object
     ) -> tuple[int, object]:
         """Complete the write synchronously at its scripted moment."""
-        del handle, payload
+        del handle
         self.writes += 1
+        self._written = len(payload)
         self._clock.now = self._started + self._timing.write
         return 0, overlapped
 
@@ -71,7 +72,7 @@ class _SynchronousReplyBackend:
     def get_overlapped_result(self, handle: object, overlapped: object) -> int:
         """Report the bytes the completed write transferred."""
         del handle, overlapped
-        return 1
+        return getattr(self, "_written", 1)
 
     def close_handle(self, handle: object) -> None:
         """Discard the event handle."""
@@ -105,7 +106,6 @@ def test_synchronous_reply_needs_budget_for_completion_and_confirmation(
     delivery = _named_pipe_reply.ReplyDelivery(
         typ.cast("named_pipe.NamedPipeBackend", backend),
         wait=lambda *_args: pytest.fail("a synchronous operation must not wait"),
-        cancel=lambda *_args: None,
         clock=clock,
     )
 
@@ -128,7 +128,6 @@ def test_reply_setup_expiry_refuses_to_issue_the_write() -> None:
     delivery = _named_pipe_reply.ReplyDelivery(
         typ.cast("named_pipe.NamedPipeBackend", backend),
         wait=lambda *_args: pytest.fail("a synchronous operation must not wait"),
-        cancel=lambda *_args: None,
         clock=clock,
     )
 

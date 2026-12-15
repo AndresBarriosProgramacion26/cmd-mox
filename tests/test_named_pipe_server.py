@@ -7,8 +7,10 @@ end rather than through the shared request pipeline alone.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import threading
 import time
 import typing as typ
 
@@ -20,6 +22,7 @@ from cmd_mox.environment import (
     EnvironmentManager,
 )
 from cmd_mox.ipc import (
+    KIND_INVOCATION,
     Invocation,
     IPCHandlers,
     NamedPipeServer,
@@ -27,7 +30,9 @@ from cmd_mox.ipc import (
     Response,
     invoke_server,
     report_passthrough_result,
+    wire,
 )
+from cmd_mox.ipc.windows import derive_pipe_name
 from tests.helpers.ipc_dispatch import dispatch_events
 
 if typ.TYPE_CHECKING:
@@ -310,3 +315,139 @@ def test_named_pipe_server_round_trips_a_large_reply(
 
     assert handled == ["large"], "the handler did not serve the request"
     assert response.stdout == payload, "the large reply was truncated or altered"
+
+
+def _invocation_envelope(command: str) -> bytes:
+    """Return a valid invocation request envelope for a raw peer to send.
+
+    A bare JSON object is rejected before dispatch, so the handler could never
+    run; this builds the same envelope the repository client sends.
+
+    Returns
+    -------
+    bytes
+        The UTF-8 request envelope, ready to write to the pipe.
+    """
+    return json.dumps({
+        **wire.invocation_to_payload(
+            Invocation(command=command, args=[], stdin="", env={}, invocation_id="raw")
+        ),
+        "kind": KIND_INVOCATION,
+        "correlation_id": "raw-peer",
+    }).encode("utf-8")
+
+
+def _raw_peer_thread(
+    pipe_name: str,
+    request: bytes,
+    sent: threading.Event,
+    release: threading.Event,
+) -> threading.Thread:
+    """Build a daemon thread that sends *request* and then never reads.
+
+    It signals *sent* once the request is written, then blocks on *release*
+    while holding the pipe open and unread, so a reply write against it
+    genuinely stalls. The handle is closed only when the thread is released.
+
+    Returns
+    -------
+    threading.Thread
+        The unstarted peer thread.
+    """
+    win32file = pytest.importorskip("win32file")
+    win32pipe = pytest.importorskip("win32pipe")
+
+    def serve() -> None:
+        """Write the request, hold the pipe open until released, then close it."""
+        handle = win32file.CreateFile(
+            pipe_name,
+            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+            0,
+            None,
+            win32file.OPEN_EXISTING,
+            0,
+            None,
+        )
+        try:
+            win32pipe.SetNamedPipeHandleState(
+                handle, win32pipe.PIPE_READMODE_MESSAGE, None, None
+            )
+            win32file.WriteFile(handle, request)
+            sent.set()
+            # Hold the pipe open and unread until the test releases us. The
+            # bound only guards against a hung test; every assertion completes
+            # far sooner, and the finally below still closes the handle.
+            release.wait(30.0)
+        finally:
+            win32file.CloseHandle(handle)
+
+    return threading.Thread(target=serve, daemon=True)
+
+
+def _wait_for_dispatch(released: list[str], timeout: float) -> None:
+    """Wait until the server has dispatched the request to its handler."""
+    deadline = time.monotonic() + timeout
+    while released != ["cmd"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def test_a_peer_that_sends_without_reading_holds_its_slot_only_until_the_deadline(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A client that sends a request but never reads cannot pin a worker.
+
+    The reply write and its peer-close probe are bounded by the reply deadline
+    and the shutdown event, so a peer that stops reading must not hold the
+    worker, the client slot, or ``stop()`` indefinitely. This drives a raw
+    handle rather than the repository client, because the repository client
+    always reads its reply.
+    """
+    pytest.importorskip("pywintypes")
+
+    socket_path = tmp_path / "ipc.sock"
+    sent = threading.Event()
+    # The peer holds its handle open and unread until ``release`` is set, so the
+    # reply write really stalls against a live-but-idle peer while stop() runs.
+    release = threading.Event()
+    reply = "z" * (256 * 1024)
+    released: list[str] = []
+
+    def handler(invocation: Invocation) -> Response:
+        """Record the dispatch and answer with a reply larger than one buffer."""
+        released.append(invocation.command)
+        return Response(stdout=reply)
+
+    server = NamedPipeServer(
+        socket_path, timeout=0.5, handlers=IPCHandlers(handler=handler)
+    )
+    server.start()
+    peer = _raw_peer_thread(
+        derive_pipe_name(socket_path), _invocation_envelope("cmd"), sent, release
+    )
+    peer.start()
+    try:
+        assert sent.wait(5.0), "the peer did not send its request"
+        _wait_for_dispatch(released, timeout=5.0)
+        started = time.monotonic()
+        server.stop()
+        elapsed = time.monotonic() - started
+    finally:
+        # Release the peer only now: a worker stuck draining its reply write is
+        # waiting for the peer to read or close, so holding the peer open while
+        # asserting worker exit would deadlock. Closing it lets the drain settle,
+        # and the second stop joins the worker that drain released.
+        release.set()
+        peer.join(5.0)
+        server.stop()
+
+    assert released == ["cmd"], "the handler did not run"
+    # ``stop()`` joins client workers within its own ``timeout``; the reply
+    # deadline and the shutdown event end the I/O wait so the join returns well
+    # under the test's ceiling. After the peer closes, a second stop finds no
+    # live worker, confirming the first bounded stop released the slot.
+    assert elapsed < 5.0, "stop() waited past its bound for a non-reading peer"
+    stopped_again = time.monotonic()
+    server.stop()
+    assert time.monotonic() - stopped_again < 1.0, (
+        "a worker was still running after the bounded stop"
+    )

@@ -920,22 +920,35 @@ prevent stale sockets from interfering with subsequent tests, while the Windows
 transport simply closes the pipe handles. The timeout is configurable via :data:
 `cmd_mox.environment.CMOX_IPC_TIMEOUT_ENV` (seconds).
 
-The named-pipe server transport is split along a port and adapter boundary.
+Both named-pipe endpoints are split along a port and adapter boundary.
 `NamedPipeServer._create_backend` builds a `Win32NamedPipeBackend` and injects
-it into `_NamedPipeState`. The state performs every Win32 operation through the
-`NamedPipeBackend` protocol declared in `cmd_mox/ipc/windows.py`; it never
-imports a `pywin32` module itself. `cmd_mox/ipc/_win32_named_pipe_backend.py`
-forwards each port operation to the guarded bindings it imports from
-`cmd_mox/ipc/windows.py`. The port also exposes `win32file` and `pywintypes`
-views, which the shared `read_pipe_message` and `write_pipe_payload` helpers in
-`windows.py` use for synchronous I/O and for matching `pywintypes.error`. The
-import guard itself lives in `windows.py` and exists once for the package.
-`write_file` sits on the port as the *asynchronous* write: the server's reply
-path starts an overlapped write through it and awaits the operation's event,
-while `write_pipe_payload` remains the synchronous helper the client uses.
-Tests inject `FakeNamedPipeBackend` from
-`cmd_mox/unittests/_named_pipe_fakes.py` in its place, which lets the transport
-logic run on any platform without replacing `pywin32` module globals.
+it into `_NamedPipeState`, and `cmd_mox/ipc/client.py` builds one in
+`_create_backend`. Each end performs every Win32 operation through the
+`NamedPipeBackend` protocol declared in `cmd_mox/ipc/windows.py`; neither
+imports a `pywin32` module at run time.
+`cmd_mox/ipc/_win32_named_pipe_backend.py` forwards each port operation to the
+guarded bindings it imports from `cmd_mox/ipc/windows.py`. The port exposes no
+`win32file` or `pywintypes` module view: a whole-module attribute would let a
+caller perform raw I/O, and match a raw error type, outside the declared
+operations. The shared `read_pipe_message` helper in `windows.py` therefore
+takes a chunk reader and the backend's `error` type instead, and both endpoints
+build their chunk reader from `cmd_mox/ipc/_overlapped_io.py`. The import guard
+itself lives in `windows.py` and exists once for the package. `write_file`,
+`open_pipe`, and `wait_named_pipe` sit on the port, so neither the reply write
+nor the client's open and busy-wait bypasses it. `write_pipe_payload` and the
+synchronous `_read_pipe_chunk` are gone. Tests inject `FakeNamedPipeBackend`
+from `cmd_mox/unittests/_named_pipe_fakes.py` in their place, which lets the
+transport logic run on any platform without replacing `pywin32` module globals.
+
+Both endpoints now run every overlapped operation through one helper,
+`cmd_mox/ipc/_overlapped_io.py`, which issues the operation, treats a returned
+or raised `ERROR_IO_PENDING` as in flight, waits on the operation event and, on
+the server, the shutdown event for the remaining budget, and on expiry or
+shutdown cancels and drains the operation before the buffer is released. The
+client previously ran its I/O on a helper thread and cancelled a blocked
+`ReadFile` with `CancelSynchronousIo`; it now does the issue, wait, cancel, and
+drain on the calling thread, so both ends share one cancellation model and no
+thread lingers to own the handle.
 
 #### Dispatch and observability decision (2026-08-21)
 
@@ -1129,13 +1142,19 @@ one deadline when the connection context has none and passes it to the connect,
 write, and read, so a slow phase cannot renew the budget for the next one.
 Stdin capture spends what start-up left of that deadline rather than starting a
 fresh budget, and running the real passthrough command is not interrupted even
-though its duration is charged to the same budget. On Windows, cancelling a
-blocked stdin read or an overlapped pipe operation allows a bounded clean-up
-grace of about one second after expiry before the timeout is reported.
+though its duration is charged to the same budget. On Windows, a blocked stdin
+read is cancelled with `CancelSynchronousIo` and joined within a bounded grace
+of about one second; an overlapped pipe operation is cancelled and then drained
+with a drain that polls for a short grace then falls back to a blocking
+`get_overlapped_result(wait=True)`: a cooperative cancellation reports the pipe
+timeout promptly, and an uncooperative one delays the report until the
+operation settles rather than freeing its buffer early.
 
 The named-pipe transport previously bounded each client read with a fixed
-30-second limit independent of the configured timeout; that limit is removed,
-so the request read and the reply delivery share `outer.timeout`.
+30-second limit independent of the configured timeout; that limit is removed.
+One per-connection deadline from `outer.timeout` now bounds both the request
+read and reply delivery, so a slow reader cannot renew its budget mid-exchange,
+and the shutdown event ends a reply wait when the server stops.
 
 Reply delivery no longer relies on `FlushFileBuffers`. On a server-side pipe
 handle that call does wait until the client has read the buffered data, but it
@@ -1153,7 +1172,13 @@ reported on the worker lifecycle as a `ServerStopped` completion. A budget
 spent during dispatch withholds the reply while leaving the handler's side
 effects committed. The Unix handler applies the same per-connection budget: the
 socket timeout is re-drawn before the reply write and again before the flush,
-and a spent budget takes the `response_dropped` path.
+and a spent budget takes the `response_dropped` path. On Windows both the reply
+write and the probe read run through `cmd_mox/ipc/_overlapped_io.py`, which on
+expiry or shutdown cancels the pending operation and then drains it. The drain
+polls for a short grace so a cooperative cancellation settles promptly, then
+falls back to a blocking wait: Win32 requires the `OVERLAPPED` and its buffer
+to stay valid until the operation completes, so freeing them under an
+uncooperative driver would be unsafe.
 
 `accept_timeout` is the accept loop's poll interval on both transports. Unix
 passes it to `serve_forever` instead of assigning `server.timeout`, bounded to

@@ -215,7 +215,7 @@ def test_dispatch_stage_delivers_an_empty_response(
 def test_deliver_reply_injects_the_transport_collaborators(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reply delivery receives the backend, the wait/cancel seams, and clock."""
+    """Reply delivery receives the backend, stop handle, and clock."""
     state = build_state()
     handle = object()
     deadline = 42.0
@@ -228,12 +228,11 @@ def test_deliver_reply_injects_the_transport_collaborators(
             self,
             backend: object,
             *,
-            wait: object,
-            cancel: object,
+            stop_handle: object,
             clock: object,
         ) -> None:
             """Record the collaborators the transport injected."""
-            records.append(("init", backend, wait, cancel, clock))
+            records.append(("init", backend, stop_handle, clock))
 
         def deliver(self, target: object, payload: object, budget: object) -> bool:
             """Record the delivery and confirm it."""
@@ -247,9 +246,8 @@ def test_deliver_reply_injects_the_transport_collaborators(
     init = records[0]
     assert init[0] == "init", "the delivery was not constructed"
     assert init[1] is state._backend, "the delivery used another backend"
-    assert init[2] == state._wait_for_overlapped, "the delivery used another wait"
-    assert init[3] == state._cancel_overlapped, "the delivery used another cancel"
-    assert init[4] is state._clock, "the delivery used another clock"
+    assert init[2] == state._win32_stop_handle, "the delivery lost the stop handle"
+    assert init[3] is state._clock, "the delivery used another clock"
     assert records[1] == ("deliver", handle, b"payload", deadline), (
         "the delivery received another operation"
     )

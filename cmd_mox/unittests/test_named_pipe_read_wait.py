@@ -58,6 +58,7 @@ class _BackendTrace:
                 "read_file",
                 "cancel_io",
                 "get_overlapped_result",
+                "poll_overlapped_result",
                 "close_handle",
             )
         }
@@ -87,11 +88,18 @@ class _BackendTrace:
         return self._originals["cancel_io"](handle, overlapped)
 
     def _get_overlapped_result(self, handle: object, overlapped: object) -> int:
-        """Record the drain and prove the production buffer is still alive."""
+        """Record the success-path drain and prove the buffer is still alive."""
         self.order.append("drain")
         assert self.live, "no buffer was allocated before the drain"
         assert self.live[0]() is not None, "the buffer was released before the drain"
         return self._originals["get_overlapped_result"](handle, overlapped)
+
+    def _poll_overlapped_result(self, handle: object, overlapped: object) -> int:
+        """Record the bounded cancellation drain and prove the buffer is alive."""
+        self.order.append("drain")
+        assert self.live, "no buffer was allocated before the drain"
+        assert self.live[0]() is not None, "the buffer was released before the drain"
+        return self._originals["poll_overlapped_result"](handle, overlapped)
 
     def _close_handle(self, handle: object) -> None:
         """Record the event release."""
@@ -99,7 +107,7 @@ class _BackendTrace:
         return self._originals["close_handle"](handle)
 
 
-def _raise_wait_failure(_event: object, _wait_ms: int) -> int:
+def _raise_wait_failure(_handles: object, _wait_ms: int) -> int:
     """Fail a wait without a result code."""
     msg = "wait failed"
     raise OSError(msg)
@@ -159,12 +167,12 @@ def test_read_chunk_accepts_a_completion_only_inside_the_budget(
     clock = _FakeClock(started)
     state._clock = clock
 
-    def wait_for_overlapped(_event: object, _wait_ms: int) -> int:
+    def wait_for_overlapped(_handles: object, _wait_ms: int) -> int:
         """Finish the read at the parameterized moment."""
         clock.now = started + finish_offset
         return FakeWin32Event.WAIT_OBJECT_0
 
-    monkeypatch.setattr(state, "_wait_for_overlapped", wait_for_overlapped)
+    monkeypatch.setattr(state._backend, "wait", wait_for_overlapped)
     handle = object()
 
     if completes:
@@ -203,14 +211,16 @@ def test_synchronous_read_accepts_a_completion_only_inside_the_budget(
     clock = _FakeClock(started)
     state._clock = clock
 
-    real_start = state._start_overlapped_read
+    real_read = state._backend.read_file
 
-    def start_read(_handle: object, _buffer: cabc.Buffer, _overlapped: object) -> int:
+    def read_file(
+        handle: object, buffer: cabc.Buffer, overlapped: object
+    ) -> tuple[int, cabc.Buffer]:
         """Complete the read synchronously at the parameterized moment."""
         clock.now = started + finish_offset
-        return real_start(_handle, _buffer, _overlapped)
+        return real_read(handle, buffer, overlapped)
 
-    monkeypatch.setattr(state, "_start_overlapped_read", start_read)
+    monkeypatch.setattr(state._backend, "read_file", read_file)
     handle = object()
 
     if completes:
@@ -240,7 +250,7 @@ def test_read_wait_failure_cancels_and_drains_before_releasing_the_event(
     state = build_state()
     trace = _BackendTrace(state._backend)
     trace.install(monkeypatch)
-    monkeypatch.setattr(state, "_wait_for_overlapped", _raise_wait_failure)
+    monkeypatch.setattr(state._backend, "wait", _raise_wait_failure)
     handle = object()
 
     with pytest.raises(OSError, match="wait failed"):
