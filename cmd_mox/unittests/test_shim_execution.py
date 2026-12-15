@@ -17,7 +17,6 @@ from cmd_mox import shim
 from cmd_mox.ipc import (
     Invocation,
     PassthroughRequest,
-    PassthroughResult,
     Response,
     _observability,
 )
@@ -124,73 +123,6 @@ def test_execute_invocation_processes_passthrough(
     assert result is final, "passthrough result was not returned"
 
 
-def test_execute_invocation_shares_deadline_with_passthrough(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Passthrough reporting receives only the original request's remainder."""
-    invocation = Invocation(
-        command="cmd", args=[], stdin="", env={}, invocation_id="abc"
-    )
-    directive = PassthroughRequest(
-        invocation_id="abc",
-        lookup_path="/bin",
-        extra_env={},
-        timeout=2.0,
-    )
-    intermediate = Response(passthrough=directive)
-    final = Response(stdout="done", stderr="", exit_code=0)
-    now = {"value": 100.0}
-    timeouts: list[float] = []
-    deadlines: list[float | None] = []
-
-    monkeypatch.setattr(shim.time, "monotonic", lambda: now["value"])
-
-    def fake_invoke(
-        _inv: Invocation, timeout: float, *, deadline: float | None = None
-    ) -> Response:
-        """Record the initial IPC budget and advance the fake clock.
-
-        Returns
-        -------
-        Response
-            The intermediate response that requests passthrough handling.
-        """
-        timeouts.append(timeout)
-        deadlines.append(deadline)
-        now["value"] = 100.6
-        return intermediate
-
-    monkeypatch.setattr(shim, "invoke_server", fake_invoke)
-    monkeypatch.setattr(shim, "_run_real_command", lambda *_args: Response(exit_code=0))
-
-    def fake_report(
-        _result: PassthroughResult,
-        timeout: float,
-        *,
-        deadline: float | None = None,
-    ) -> Response:
-        """Record the remaining budget passed to passthrough reporting.
-
-        Returns
-        -------
-        Response
-            The completed response returned by passthrough reporting.
-        """
-        timeouts.append(timeout)
-        deadlines.append(deadline)
-        return final
-
-    monkeypatch.setattr(shim, "report_passthrough_result", fake_report)
-
-    result = _execute_invocation(invocation, timeout=1.0, deadline=101.0)
-
-    assert result is final, "passthrough report response was not returned"
-    assert timeouts == pytest.approx([1.0, 0.4]), (
-        "passthrough reporting did not receive the original deadline's remainder"
-    )
-    assert deadlines == [101.0, 101.0], "The absolute deadline must span both IPC calls"
-
-
 def test_timeout_remaining_without_deadline_returns_configured_timeout() -> None:
     """No shared deadline preserves the cooperative timeout value."""
     assert shim._timeout_remaining(2.5, None) == pytest.approx(2.5), (
@@ -203,8 +135,15 @@ def _assert_passthrough_expiry_event(
     finished_at: float,
     counters_before: dict[_observability.EventKey, int],
 ) -> None:
-    """Verify the single bounded event and its command-inclusive duration."""
-    [event] = events
+    """Verify the single expiry event and its command-inclusive duration."""
+    # The passthrough also records an ipc.passthrough.import event, so narrow to
+    # the report event this test is about.
+    expiry_events = [
+        event
+        for event in events
+        if getattr(event, "operation", None) == "ipc.shim.passthrough_report"
+    ]
+    [event] = expiry_events
     assert isinstance(event, _observability.IPCEvent), "an IPC event was expected"
     assert event.operation == "ipc.shim.passthrough_report", "Wrong expiry operation"
     assert event.outcome == "deadline_expired", "Wrong expiry outcome"
@@ -244,7 +183,7 @@ def test_passthrough_deadline_expiry_emits_bounded_event(
     monkeypatch.setattr(shim.time, "perf_counter", lambda: now["value"])
     monkeypatch.setattr(shim.path_utils, "IS_WINDOWS", False)
 
-    def finish_command(*_args: object) -> Response:
+    def finish_command(*_args: object, **_kwargs: object) -> Response:
         """Return command output after the shared reporting deadline expires.
 
         Returns
@@ -354,7 +293,7 @@ def test_passthrough_report_failure_preserves_nonzero_exit_code(
     monkeypatch.setattr(
         shim,
         "_run_real_command",
-        lambda *_args: Response(
+        lambda *_args, **_kw: Response(
             stdout="command output", stderr="command error", exit_code=2
         ),
     )
@@ -379,7 +318,16 @@ def test_passthrough_report_failure_preserves_nonzero_exit_code(
         shim._handle_passthrough(invocation, response, timeout=1.0)
 
     _assert_exit_code(exc, 2)
-    assert not events, "Client-path failures must not gain a duplicate shim event"
+    # The passthrough legitimately records its import and launch path; what it
+    # must not additionally report is the failed acknowledgement itself.
+    report_events = [
+        event
+        for event in events
+        if getattr(event, "operation", None) == "ipc.shim.passthrough_report"
+    ]
+    assert not report_events, (
+        "Client-path failures must not gain a duplicate shim event"
+    )
     captured = capsys.readouterr()
     assert captured.out == "command output", (
         "A report failure must not discard passthrough stdout"
@@ -407,7 +355,7 @@ def test_passthrough_report_failure_survives_stdout_write_failure(
     monkeypatch.setattr(
         shim,
         "_run_real_command",
-        lambda *_args: Response(stdout="command output", exit_code=2),
+        lambda *_args, **_kw: Response(stdout="command output", exit_code=2),
     )
 
     def raise_error(*_: object, **__: object) -> typ.NoReturn:

@@ -925,6 +925,30 @@ def test_passthrough_runs_the_real_command(cmd_mox, monkeypatch):
 Keep `CMOX_REAL_COMMAND_<name>` for tests. Elsewhere, letting the shim resolve
 the command from the original `PATH` avoids masking a misconfigured system.
 
+The real command runs through [Cuprum](https://github.com/leynos/cuprum), which
+CmdMox pins as a runtime dependency. The passthrough result is unchanged: exit
+status `127` for a missing program, `126` for one that cannot run, `124` and a
+`"<cmd>: timeout after <n> seconds"` message for a timeout, text capture of
+stdout and stderr, and the child keeps the calling process's session and
+terminal. Two things do change:
+
+- **Latency.** Cuprum's import costs roughly 150–350 ms, paid once per
+  passthrough call in the short-lived shim. A test that only uses doubles never
+  imports Cuprum and pays nothing for it; only a real passthrough call does.
+- **Fallback.** If the shim runs under an interpreter that cannot import
+  Cuprum — for example a system Python outside the virtual environment — the
+  real command still runs, through an equivalent standard-library launch, so
+  passthrough keeps working. The [Cuprum users' guide](cuprum-users-guide.md)
+  documents the underlying API.
+
+Both the import outcome and the launch path are recorded as bounded events in
+the shim's own process (`ipc.passthrough.import` and `ipc.passthrough.launch`).
+They are counted in process and are not logged or sent to the test process, so
+seeing them requires capturing in-process events rather than configuring
+logging; [the developers' guide](developers-guide.md#passthrough-observability)
+describes them. This keeps a shim's logging handlers from writing into the
+command's captured output.
+
 ## Record and replay fixtures
 
 Passthrough can also save what it sees. Recording runs a real command once and
@@ -1668,8 +1692,11 @@ CmdMox sets these variables during replay. Most tests never need to touch them.
   [Troubleshooting](#a-shim-fails-with-stdin-read-timed-out)); whatever remains
   covers connecting, sending the request, receiving the answer, and reporting a
   passthrough result. A passthrough command itself is never interrupted, but
-  its running time is charged to the same budget. On Windows a cancelled read
-  or exchange may take up to about a second longer to clean up.
+  its running time is charged to the same budget. The one exception is Cuprum's
+  import cost on the passthrough path: the shim imports Cuprum before running
+  the command and extends its budget by the import duration, so a slow import
+  does not consume the time left to report the result. On Windows a cancelled
+  read or exchange may take up to about a second longer to clean up.
 - `CMOX_REAL_COMMAND_<name>`: for passthrough spies, the executable to run
   instead of searching `PATH`. Intended for tests only.
 - `CMD_MOX_PLATFORM_OVERRIDE`: deprecated; the platform the support helpers
