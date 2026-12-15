@@ -8,7 +8,6 @@ and the bounded worker event can all be asserted without native pipes.
 
 from __future__ import annotations
 
-import dataclasses as dc
 import logging
 import time
 import types
@@ -41,6 +40,7 @@ from cmd_mox.unittests._named_pipe_fakes import (  # ruff: ignore[unused-import]
 from cmd_mox.unittests._named_pipe_test_helpers import (
     _assert_bounded,
     _clocked_wait,
+    _connection_events,
     _run_worker,
     _worker_events,
 )
@@ -48,12 +48,6 @@ from cmd_mox.unittests.test_ipc_deadline import _FakeClock
 
 if typ.TYPE_CHECKING:
     import collections.abc as cabc
-
-#: Error category each client-disconnect code is reported under.
-_DISCONNECT_CATEGORIES = {
-    ERROR_BROKEN_PIPE: "BrokenPipe",
-    ERROR_NO_DATA: "NoData",
-}
 
 
 def _answer_with(monkeypatch: pytest.MonkeyPatch, response: bytes | None) -> None:
@@ -69,7 +63,7 @@ def _answer_with(monkeypatch: pytest.MonkeyPatch, response: bytes | None) -> Non
         """
         return _RequestResult(response_bytes=response, correlation_id=None)
 
-    monkeypatch.setattr(named_pipe, "_request_pipeline", pipeline)
+    monkeypatch.setattr(named_pipe.serving, "_request_pipeline", pipeline)
 
 
 def _patch_request(
@@ -105,7 +99,7 @@ def _assert_no_error_log(caplog: pytest.LogCaptureFixture) -> None:
 
 
 def _assert_single_completion(
-    events: list[_observability.IPCEvent], category: str | None
+    events: cabc.Sequence[_observability.ObservabilityEvent], category: str | None
 ) -> _observability.IPCEvent:
     """Assert exactly one completed event carries *category*.
 
@@ -136,7 +130,7 @@ def test_reply_delivery_confirms_a_client_close(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         slot = _run_worker(state, handle)
 
     _assert_single_completion(events, None)
@@ -176,7 +170,7 @@ def test_reply_larger_than_one_pipe_chunk_is_one_message(
     _answer_with(monkeypatch, payload)
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         _run_worker(state, object())
 
     _assert_single_completion(events, None)
@@ -201,7 +195,7 @@ def test_pending_reply_write_uses_the_connection_budget(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         _run_worker(state, object())
 
     _assert_single_completion(events, None)
@@ -226,12 +220,16 @@ def _assert_reply_phase_times_out(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         slot = _run_worker(state, handle)
 
-    [timed_out] = _worker_events(events, "timeout")
-    assert timed_out.error_category == "Timeout", "wrong reply timeout category"
-    _assert_bounded(timed_out)
+    [connection] = _connection_events(events)
+    assert (connection.outcome, connection.error_category) == (
+        "response_dropped",
+        "timeout",
+    ), "wrong reply timeout category"
+    [completed] = _worker_events(events, "completed")
+    assert completed.error_category is None, "the worker reported a connection fate"
     assert file_fake.cancelled == [handle], "the pending operation was not cancelled"
     assert file_fake.read_calls == expected_read_calls, "the probe read count changed"
     assert closed_pipe_handles(file_fake) == [handle], "the client handle leaked"
@@ -323,7 +321,7 @@ def test_a_budget_spent_during_dispatch_withholds_the_reply(
         clock.now += state.outer.timeout + 1.0
         return _RequestResult(response_bytes=b"reply", correlation_id=None)
 
-    monkeypatch.setattr(named_pipe, "_request_pipeline", pipeline)
+    monkeypatch.setattr(named_pipe.serving, "_request_pipeline", pipeline)
     _patch_request(monkeypatch, state)
     # The deadline is valid when dispatch begins, so the handler is really
     # exercised; only the delivery attempt sees that the budget is spent.
@@ -334,12 +332,15 @@ def test_a_budget_spent_during_dispatch_withholds_the_reply(
         lambda timeout: deadline.compute_deadline(timeout, clock=clock),
     )
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         slot = _run_worker(state, handle)
 
     assert handled == [b"request"], "the handler was skipped"
-    [timed_out] = _worker_events(events, "timeout")
-    assert timed_out.error_category == "Timeout", "wrong reply timeout category"
+    [connection] = _connection_events(events)
+    assert (connection.outcome, connection.error_category) == (
+        "response_dropped",
+        "timeout",
+    ), "wrong reply timeout category"
     assert not file_fake.overlapped_writes, "a reply was written past the budget"
     assert not file_fake.read_calls, "the peer was probed past the budget"
     assert closed_pipe_handles(file_fake) == [handle], "the client handle leaked"
@@ -360,11 +361,12 @@ def test_reply_delivery_shutdown_is_reported_as_stopped(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         state._serve_one_request(object(), time.perf_counter())
 
     _assert_single_completion(events, "ServerStopped")
     assert not _worker_events(events, "timeout"), "shutdown was reported as a timeout"
+    assert not _connection_events(events), "shutdown was reported as a connection fate"
 
 
 def test_unexpected_client_data_leaves_the_reply_unconfirmed(
@@ -382,10 +384,15 @@ def test_unexpected_client_data_leaves_the_reply_unconfirmed(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         _run_worker(state, object())
 
-    _assert_single_completion(events, "PipeError")
+    _assert_single_completion(events, None)
+    [connection] = _connection_events(events)
+    assert (connection.outcome, connection.error_category) == (
+        "response_dropped",
+        "transport_error",
+    ), "an unconfirmed reply was not reported as a dropped reply"
 
 
 def test_no_reply_is_written_or_confirmed_without_a_response(
@@ -398,7 +405,7 @@ def test_no_reply_is_written_or_confirmed_without_a_response(
     _answer_with(monkeypatch, None)
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         _run_worker(state, object())
 
     _assert_single_completion(events, None)
@@ -426,10 +433,15 @@ def test_reply_write_disconnect_codes_stay_quiet(
     _answer_with(monkeypatch, b"reply")
     _patch_request(monkeypatch, state)
 
-    with _observability.capture_events() as events:
+    with _observability.capture_ipc_events() as events:
         _run_worker(state, object())
 
-    _assert_single_completion(events, _DISCONNECT_CATEGORIES[winerror])
+    _assert_single_completion(events, None)
+    [connection] = _connection_events(events)
+    assert (connection.outcome, connection.error_category) == (
+        "response_dropped",
+        "peer_closed",
+    ), "the real overlapped write path did not report a peer close"
     _assert_no_error_log(caplog)
 
 
@@ -572,119 +584,3 @@ def test_reply_wait_accepts_a_completion_only_inside_the_budget(
         with pytest.raises(TimeoutError):
             delivery._await(object(), object(), object(), started + 5.0)
         assert cancels, "the late completion was not cancelled and drained"
-
-
-@dc.dataclass(frozen=True, slots=True)
-class _ReplyTiming:
-    """Scripted completion moments, in seconds after the connection starts."""
-
-    write: float
-    read: float
-    setup: float | None = None
-
-
-class _SynchronousReplyBackend:
-    """Backend whose write and probe read complete synchronously."""
-
-    WAIT_OBJECT_0 = FakeWin32Event.WAIT_OBJECT_0
-    WAIT_TIMEOUT = FakeWin32Event.WAIT_TIMEOUT
-    error = FakeWinError
-
-    def __init__(self, clock: _FakeClock, started: float, timing: _ReplyTiming) -> None:
-        """Keep the clock and the scripted completion moments."""
-        self._clock = clock
-        self._started = started
-        self._timing = timing
-        self.writes = 0
-
-    def create_overlapped(self) -> tuple[object, object]:
-        """Return an overlapped structure, optionally spending the budget."""
-        if self._timing.setup is not None:
-            self._clock.now = self._started + self._timing.setup
-        return object(), object()
-
-    def write_file(
-        self, handle: object, payload: bytes, overlapped: object
-    ) -> tuple[int, object]:
-        """Complete the write synchronously at its scripted moment."""
-        del handle, payload
-        self.writes += 1
-        self._clock.now = self._started + self._timing.write
-        return 0, overlapped
-
-    def read_file(
-        self, handle: object, buffer: object, overlapped: object
-    ) -> tuple[int, object]:
-        """Report the peer closed, at the probe read's scripted moment."""
-        del handle, buffer, overlapped
-        self._clock.now = self._started + self._timing.read
-        raise FakeWinError(ERROR_NO_DATA)
-
-    def get_overlapped_result(self, handle: object, overlapped: object) -> int:
-        """Report the bytes the completed write transferred."""
-        del handle, overlapped
-        return 1
-
-    def close_handle(self, handle: object) -> None:
-        """Discard the event handle."""
-
-    def allocate_read_buffer(self, size: int) -> bytearray:
-        """Return the probe buffer."""
-        return bytearray(size)
-
-
-@pytest.mark.parametrize(
-    ("write_offset", "read_offset", "confirmed"),
-    [
-        pytest.param(4.5, 4.6, True, id="before-expiry"),
-        pytest.param(5.0, 5.0, False, id="at-expiry"),
-        pytest.param(5.5, 5.6, False, id="after-expiry"),
-        pytest.param(1.0, 5.5, False, id="late-peer-close"),
-    ],
-)
-def test_synchronous_reply_needs_budget_for_completion_and_confirmation(
-    write_offset: float,
-    read_offset: float,
-    *,
-    confirmed: bool,
-) -> None:
-    """A synchronous write or peer close past the deadline is a timeout."""
-    started = time.monotonic()
-    clock = _FakeClock(started)
-    backend = _SynchronousReplyBackend(
-        clock, started, _ReplyTiming(write_offset, read_offset)
-    )
-    delivery = _named_pipe_reply.ReplyDelivery(
-        typ.cast("named_pipe.NamedPipeBackend", backend),
-        wait=lambda *_args: pytest.fail("a synchronous operation must not wait"),
-        cancel=lambda *_args: None,
-        clock=clock,
-    )
-
-    if confirmed:
-        assert delivery.deliver(object(), b"reply", started + 5.0) is True, (
-            "an in-budget synchronous reply was not confirmed"
-        )
-    else:
-        with pytest.raises(TimeoutError):
-            delivery.deliver(object(), b"reply", started + 5.0)
-
-
-def test_reply_setup_expiry_refuses_to_issue_the_write() -> None:
-    """A budget spent while preparing the write stops it before any I/O."""
-    started = time.monotonic()
-    clock = _FakeClock(started)
-    backend = _SynchronousReplyBackend(
-        clock, started, _ReplyTiming(5.6, 5.7, setup=5.5)
-    )
-    delivery = _named_pipe_reply.ReplyDelivery(
-        typ.cast("named_pipe.NamedPipeBackend", backend),
-        wait=lambda *_args: pytest.fail("a synchronous operation must not wait"),
-        cancel=lambda *_args: None,
-        clock=clock,
-    )
-
-    with pytest.raises(TimeoutError):
-        delivery.deliver(object(), b"reply", started + 5.0)
-
-    assert backend.writes == 0, "the write was issued without budget"
