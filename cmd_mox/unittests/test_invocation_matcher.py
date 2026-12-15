@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses as dc
+import sys
 import typing as typ
+import warnings
 
 import pytest
 
@@ -43,7 +45,7 @@ class MatchCase:
 
 def _assert_match(case: MatchCase) -> None:
     """Assert that one invocation matches its recording as expected."""
-    matcher = InvocationMatcher(strict=case.strict)
+    matcher = InvocationMatcher(strict_matching=case.strict)
     invocation = make_invocation(**case.inv_kwargs)
     recording = make_recorded_invocation(case.spec)
 
@@ -218,7 +220,7 @@ class TestInvocationMatcherFindMatch:
 
     def test_find_match_returns_none_when_no_candidates(self) -> None:
         """find_match returns None when no recordings match."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         inv = make_invocation(command="curl")
         recordings = [make_recorded_invocation(RecordedInvocationSpec(command="git"))]
         consumed = set[int]()
@@ -228,7 +230,7 @@ class TestInvocationMatcherFindMatch:
 
     def test_find_match_skips_consumed_indices(self) -> None:
         """find_match skips indices in the consumed set."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         inv = make_invocation()
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=0)),
@@ -241,7 +243,7 @@ class TestInvocationMatcherFindMatch:
 
     def test_find_match_returns_single_compatible_recording(self) -> None:
         """find_match returns index 0 when only one recording is compatible."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         inv = make_invocation()
         recordings = [make_recorded_invocation()]
         consumed = set[int]()
@@ -273,7 +275,7 @@ class TestInvocationMatcherFindMatch:
         expected: int,
     ) -> None:
         """Strict mode prefers specific env_subset; falls back on mismatch."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         inv = make_invocation(env=inv_env)
         recordings = [
             # Generic: empty env_subset, always matches in strict mode
@@ -296,7 +298,7 @@ class TestInvocationMatcherFindMatch:
         ("matcher_kwargs", "inv_kwargs", "rec_specs", "expected"),
         [
             pytest.param(
-                {"strict": True},
+                {"strict_matching": True},
                 {"stdin": "hello"},
                 [
                     RecordedInvocationSpec(sequence=0, stdin="hello", stdout="exact"),
@@ -306,7 +308,7 @@ class TestInvocationMatcherFindMatch:
                 id="strict_prefers_exact_stdin",
             ),
             pytest.param(
-                {"strict": False},
+                {"strict_matching": False},
                 {"stdin": "payload"},
                 [
                     RecordedInvocationSpec(sequence=0, stdin="other", stdout="wrong"),
@@ -316,7 +318,7 @@ class TestInvocationMatcherFindMatch:
                 id="fuzzy_prefers_matching_stdin",
             ),
             pytest.param(
-                {"strict": True},
+                {"strict_matching": True},
                 {},
                 [
                     RecordedInvocationSpec(sequence=0, stdout="first"),
@@ -326,7 +328,7 @@ class TestInvocationMatcherFindMatch:
                 id="tie_breaking_prefers_earlier_sequence",
             ),
             pytest.param(
-                {"strict": False},
+                {"strict_matching": False},
                 {"stdin": "mismatch", "env": {"K": "wrong"}},
                 [
                     RecordedInvocationSpec(
@@ -365,7 +367,7 @@ class TestInvocationMatcherFindMatch:
 
     def test_fuzzy_stdin_match_outranks_env_specificity(self) -> None:
         """A matching stdin outranks any amount of recorded env specificity."""
-        matcher = InvocationMatcher(strict=False)
+        matcher = InvocationMatcher(strict_matching=False)
         invocation = make_invocation(stdin="live input", env={"A": "1", "B": "2"})
         recordings = [
             # Earlier position, lower sequence, and two matching env pairs...
@@ -392,7 +394,7 @@ class TestInvocationMatcherFindMatch:
 
     def test_fuzzy_best_fit_prefers_more_env_matches(self) -> None:
         """In fuzzy mode, prefer candidate with more matching env pairs."""
-        matcher = InvocationMatcher(strict=False)
+        matcher = InvocationMatcher(strict_matching=False)
         inv = make_invocation(env={"FOO": "bar", "BAZ": "qux"})
         recordings = [
             # First has 1 matching env pair
@@ -417,12 +419,107 @@ class TestInvocationMatcherFindMatch:
         assert result == 1
 
 
+# This pair differs in stdin, so strict matching rejects it and fuzzy
+# matching accepts it. Shared by the keyword-surface tests below.
+_DIVERGENT_INVOCATION = make_invocation(stdin="live", env={})
+_DIVERGENT_RECORDING = make_recorded_invocation(
+    RecordedInvocationSpec(stdin="recorded", env_subset={"K": "v"})
+)
+
+
+class TestInvocationMatcherKeywordSurface:
+    """The matcher uses one strict-matching name, keeping a deprecated alias."""
+
+    @pytest.mark.parametrize(
+        "mode_case",
+        [(True, False), (False, True)],
+        ids=["strict", "fuzzy"],
+    )
+    def test_strict_matching_is_the_canonical_keyword(
+        self, mode_case: tuple[bool, bool]
+    ) -> None:
+        """``strict_matching`` selects the mode without a deprecation warning."""
+        strict_matching, expected = mode_case
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            matcher = InvocationMatcher(strict_matching=strict_matching)
+
+        assert (
+            matcher.matches(_DIVERGENT_INVOCATION, _DIVERGENT_RECORDING) is expected
+        ), f"strict_matching={strict_matching} should match is {expected}"
+
+    @pytest.mark.parametrize(
+        "mode_case",
+        [(True, False), (False, True)],
+        ids=["strict", "fuzzy"],
+    )
+    def test_strict_keyword_is_a_deprecated_alias(
+        self, mode_case: tuple[bool, bool]
+    ) -> None:
+        """``strict`` still works but warns; it maps to ``strict_matching``."""
+        strict, expected = mode_case
+        with pytest.warns(DeprecationWarning, match="strict_matching"):
+            matcher = InvocationMatcher(strict=strict)
+
+        assert (
+            matcher.matches(_DIVERGENT_INVOCATION, _DIVERGENT_RECORDING) is expected
+        ), f"deprecated strict={strict} should match is {expected}"
+
+    @pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+    def test_strict_keyword_warns_exactly_once_at_the_call_site(
+        self, mode: str
+    ) -> None:
+        """The alias emits one ``DeprecationWarning`` attributed to the caller.
+
+        The plan requires exactly one warning per alias call, located at the
+        caller rather than inside the matcher, so a future second warning or a
+        wrong ``stacklevel`` is caught.
+        """
+        strict = mode == "strict"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            InvocationMatcher(strict=strict)
+
+        deprecations = [
+            warning
+            for warning in caught
+            if issubclass(warning.category, DeprecationWarning)
+        ]
+        assert len(deprecations) == 1, "the alias should warn exactly once"
+        assert deprecations[0].filename == sys._getframe().f_code.co_filename, (
+            "the warning should be attributed to this caller"
+        )
+
+    def test_omitting_both_keywords_is_rejected(self) -> None:
+        """With neither keyword the matcher stays required, raising ``TypeError``."""
+        with pytest.raises(TypeError, match="strict_matching"):
+            InvocationMatcher()
+
+    @pytest.mark.parametrize(
+        "both_supplied",
+        [(True, True), (False, False), (True, False), (False, True)],
+        ids=["agree-true", "agree-false", "disagree-true-false", "disagree-false-true"],
+    )
+    def test_supplying_both_keywords_is_rejected(
+        self, both_supplied: tuple[bool, bool]
+    ) -> None:
+        """Passing both names always raises ``TypeError``.
+
+        This covers the whole 2x2 boolean domain: agreeing pairs and
+        disagreeing pairs both fail, so a caller never has to guess which name
+        won.
+        """
+        strict_matching, strict = both_supplied
+        with pytest.raises(TypeError, match="strict"):
+            InvocationMatcher(strict_matching=strict_matching, strict=strict)
+
+
 class TestInvocationMatcherDiscriminatingCases:
     """Cases that separate rules the earlier tables could not tell apart."""
 
     def test_missing_live_env_key_never_satisfies_a_pair(self) -> None:
         """A recorded env pair needs its key present in the live environment."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recording = make_recorded_invocation(
             RecordedInvocationSpec(env_subset={"MISSING": "value"})
         )
@@ -431,14 +528,14 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_empty_env_subset_matches_any_environment(self) -> None:
         """An empty env_subset imposes no constraint in strict mode."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recording = make_recorded_invocation(RecordedInvocationSpec(env_subset={}))
 
         assert matcher.matches(make_invocation(env={"ANY": "thing"}), recording) is True
 
     def test_all_candidates_consumed_returns_none(self) -> None:
         """Consuming every compatible recording leaves no candidate."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=0)),
             make_recorded_invocation(RecordedInvocationSpec(sequence=1)),
@@ -448,13 +545,13 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_empty_recordings_list_returns_none(self) -> None:
         """An empty fixture has nothing to select."""
-        matcher = InvocationMatcher(strict=False)
+        matcher = InvocationMatcher(strict_matching=False)
 
         assert _find_match(matcher, make_invocation(), [], set()) is None
 
     def test_lower_sequence_later_in_the_list_wins(self) -> None:
         """The tie-break reads ``sequence``, not list position."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=5)),
             make_recorded_invocation(RecordedInvocationSpec(sequence=1)),
@@ -464,7 +561,7 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_equal_sequence_falls_back_to_list_order(self) -> None:
         """Equal ``sequence`` values keep the earlier list position."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=3)),
             make_recorded_invocation(RecordedInvocationSpec(sequence=3)),
@@ -474,7 +571,7 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_find_match_returns_caller_supplied_indices(self) -> None:
         """Selection reports the caller's original index, even when sparse."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         candidates = [
             (3, make_recorded_invocation(RecordedInvocationSpec(sequence=5))),
             (7, make_recorded_invocation(RecordedInvocationSpec(sequence=0))),
@@ -484,7 +581,7 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_exact_tie_keeps_first_supplied_candidate(self) -> None:
         """An exact tie keeps encounter order, which need not be fixture order."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=3)),
             make_recorded_invocation(RecordedInvocationSpec(sequence=3)),
@@ -495,7 +592,7 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_negative_sequence_wins_the_tie_break(self) -> None:
         """A negative sequence still beats any larger sequence."""
-        matcher = InvocationMatcher(strict=True)
+        matcher = InvocationMatcher(strict_matching=True)
         recordings = [
             make_recorded_invocation(RecordedInvocationSpec(sequence=2)),
             make_recorded_invocation(RecordedInvocationSpec(sequence=-1)),
@@ -505,7 +602,7 @@ class TestInvocationMatcherDiscriminatingCases:
 
     def test_subset_size_decides_in_fuzzy_mode(self) -> None:
         """A larger env_subset wins when both candidates match one pair."""
-        matcher = InvocationMatcher(strict=False)
+        matcher = InvocationMatcher(strict_matching=False)
         invocation = make_invocation(stdin="same", env={"K": "v"})
         recordings = [
             make_recorded_invocation(
